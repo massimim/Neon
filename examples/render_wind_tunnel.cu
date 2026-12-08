@@ -52,6 +52,9 @@
 //   ./build/examples/carbon_example_render_wind_tunnel --render-compare 960x540,3840x2160
 // --render-compare renders every viewer style (ray march, density splat, surfel) at each
 // listed size from one solve and writes cmp_<W>x<H>_<style>.ppm plus cmp_timings.csv.
+//   ./build/examples/carbon_example_render_wind_tunnel --q-anim-every 50 --anim-resolution 1920x1080
+// --q-anim-every writes a colour Q-criterion frame (<frame-prefix>NNNNN.ppm) every N steps
+// of the solve instead of the stills. examples/tools/ turns frames into PNG / APNG.
 // The third positional argument is the VTK XML ImageData (.vti) volume dump of the
 // raw velocity / speed / Q-criterion fields, written next to the two renderings.
 
@@ -649,6 +652,10 @@ print_usage(const char* prog) -> void {
                "  --resolution WxH          Still / viewer frame size (default 1920x1080).\n"
                "  --anim-resolution WxH     --render-every / --render-bench frame size\n"
                "                            (default 960x540).\n"
+               "  --q-anim-every N          Instead of the stills, write a colour Q-criterion\n"
+               "                            frame (Q opacity, speed hue, ray-marched) every N\n"
+               "                            iterations (rounded up to even) at\n"
+               "                            --anim-resolution, named PREFIXNNNNN.ppm.\n"
                "  --anim-sigma PX           Splat radius of those frames in pixels; 0 (the\n"
                "                            default) scales it with pixels per cell. Cost\n"
                "                            grows with its square.\n"
@@ -696,6 +703,7 @@ main(int argc,
   Resolution anim_res{960, 540};
   std::vector<Resolution> compare_res;
   float anim_sigma_override = 0.0F;
+  int64_t q_anim_every = 0;
 #ifdef CARBON_HAVE_VIEWER_WEB
   bool web = false;
   int web_port = 5000;
@@ -718,6 +726,8 @@ main(int argc,
         CARBON_LOG_ERROR("render_wind_tunnel: {} expects WxH with both in [16, 8192]", arg);
         return EXIT_FAILURE;
       }
+    } else if (arg == "--q-anim-every" && i + 1 < argc) {
+      q_anim_every = std::max<int64_t>(0, std::atoll(argv[++i]));
     } else if (arg == "--anim-sigma" && i + 1 < argc) {
       const char* text = argv[++i];
       char* end = nullptr;
@@ -753,6 +763,16 @@ main(int argc,
       ++positional;
     }
   }
+
+  if (q_anim_every > 0 && (render_every > 0 || render_bench > 0 || !compare_res.empty())) {
+    CARBON_LOG_ERROR(
+        "render_wind_tunnel: --q-anim-every runs the solve itself and cannot be "
+        "combined with --render-every, --render-bench or --render-compare");
+    return EXIT_FAILURE;
+  }
+  // Frames are taken after an even number of steps, when the freshest populations are in
+  // pop_a, which is what the macroscopic kernel reads.
+  q_anim_every += q_anim_every % 2;
 
   if (!want_multi_gpu) {
     const char* multi = std::getenv("CARBON_WT_MULTI_GPU");
@@ -1092,7 +1112,9 @@ main(int argc,
   // cross-GPU halo peer-copy could read a population iteration N was still writing —
   // which blew up a thick-span 3D wake on > 1 GPU.)
   const auto solve_t0 = std::chrono::steady_clock::now();
-  for (int64_t it = 0; it < k_iters; ++it) {
+  // --q-anim-every steps the solve later, once the Q pipeline and the renderers exist.
+  const int64_t solve_iters = (q_anim_every > 0) ? 0 : k_iters;
+  for (int64_t it = 0; it < solve_iters; ++it) {
     const bool even = (it % 2 == 0);
     if (render_every > 0 && it % render_every == 0) {
       carbon::Skeleton& sk = even ? *sk_fused_ab : *sk_fused_ba;
@@ -1257,7 +1279,8 @@ main(int argc,
   stream.wait();
 
   const float inv_ulb = 1.0F / static_cast<float>(k_ulb);
-  carbon::make_qcriterion_kernel(dense, velocity, qfield, inv_ulb).launch(stream);
+  const auto q_kernel = carbon::make_qcriterion_kernel(dense, velocity, qfield, inv_ulb);
+  q_kernel.launch(stream);
   stream.wait();
   const carbon::Halo<float, 1> q_halo(qfield);
   q_halo(stream);
@@ -1838,6 +1861,70 @@ main(int argc,
                                         {-0.62F, 0.58F, 0.49F}, {0.0F, 0.0F, 1.0F}, 0.785398F, w,
                                         h);
   };
+
+  if (q_anim_every > 0) {
+    // Q needs velocity gradients, so unlike the --render-every splat it cannot ride on the
+    // step: each frame re-extracts the macroscopic fields from pop_a, recomputes Q, and
+    // ray-marches the speed-tinted Q style. Its colour range is the fixed speed range
+    // q_tint_opts maps (0 to 1.5 u_inf) and its opacity is raw Q, so frames do not flicker
+    // the way a per-frame normalisation would.
+    const int w = k_anim_w;
+    const int h = k_anim_h;
+    carbon::RayMarchImage a_vel(sys, w, h);
+    carbon::RayMarchImage a_q(sys, w, h);
+    carbon::RayMarchImage a_sphere(sys, w, h);
+    const carbon::Camera a_camera = make_view_camera(w, h);
+    std::vector<float> rgb;
+    double frame_ms = 0.0;
+    int64_t frames = 0;
+    const auto render_q_frame = [&]() -> bool {
+      const auto t0 = std::chrono::steady_clock::now();
+      macro.launch(stream);
+      vel_halo(stream);
+      q_kernel.launch(stream);
+      q_halo(stream);
+      q_to_qpos.launch(stream);
+      stream.wait();
+      render_for_camera(a_camera, a_vel, a_q, a_sphere, Layers::QTinted);
+      if (world_rank(sys) == 0) {
+        carbon::viewer::rgb_from_composited_layers(a_q, a_sphere, background, rgb);
+        char suffix[32];
+        std::snprintf(suffix, sizeof(suffix), "%05lld.ppm", static_cast<long long>(frames));
+        const std::string path = frame_prefix + suffix;
+        if (!write_rgb_interleaved_ppm(path, w, h, rgb)) {
+          CARBON_LOG_ERROR("render_wind_tunnel: failed to write {}", path);
+          return false;
+        }
+      }
+      ++frames;
+      frame_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return true;
+    };
+    const auto q_anim_t0 = std::chrono::steady_clock::now();
+    for (int64_t it = 0; it < k_iters; ++it) {
+      if (it % q_anim_every == 0) {
+        sk_ab.wait();
+        sk_ba.wait();
+        if (!render_q_frame()) {
+          return EXIT_FAILURE;
+        }
+      }
+      ((it % 2 == 0) ? sk_ab : sk_ba).run();
+    }
+    sk_ab.wait();
+    sk_ba.wait();
+    if (!render_q_frame()) {
+      return EXIT_FAILURE;
+    }
+    CARBON_LOG_INFO(
+        "render_wind_tunnel: Q animation {}x{}: {} iterations, {} frames ({}*.ppm), {:.1f} s "
+        "total, {:.1f} ms per frame (fields + Q + ray march + write)",
+        w, h, k_iters, frames, frame_prefix,
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - q_anim_t0).count(),
+        frame_ms / static_cast<double>(frames));
+    return EXIT_SUCCESS;
+  }
 
   if (!compare_res.empty()) {
     // Every render style the viewer offers, rendered from the same solved state at each
