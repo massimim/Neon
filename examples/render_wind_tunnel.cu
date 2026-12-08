@@ -48,6 +48,10 @@
 //   ./build/examples/carbon_example_render_wind_tunnel
 //   ./build/examples/carbon_example_render_wind_tunnel --web --port 5000
 //   ./build/examples/carbon_example_render_wind_tunnel --multi-gpu
+//   ./build/examples/carbon_example_render_wind_tunnel --resolution 3840x2160
+//   ./build/examples/carbon_example_render_wind_tunnel --render-compare 960x540,3840x2160
+// --render-compare renders every viewer style (ray march, density splat, surfel) at each
+// listed size from one solve and writes cmp_<W>x<H>_<style>.ppm plus cmp_timings.csv.
 // The third positional argument is the VTK XML ImageData (.vti) volume dump of the
 // raw velocity / speed / Q-criterion fields, written next to the two renderings.
 
@@ -55,6 +59,7 @@
 #include "d3q19.h"
 #include "d3q27.h"
 #include "lbm_kernels.h"
+#include "viewer/render_rgb_utils.h"
 #include "wind_tunnel_fused_render.h"
 
 #include <carbon/carbon.h>
@@ -77,6 +82,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -86,7 +92,6 @@
 
 #ifdef CARBON_HAVE_VIEWER
 #include "viewer/carbon_viewer.h"
-#include "viewer/render_rgb_utils.h"
 #endif
 
 namespace {
@@ -406,6 +411,79 @@ write_rgb_ppm(std::string_view path,
   return static_cast<bool>(out);
 }
 
+// Interleaved-RGB counterpart of write_rgb_ppm, for the viewer's rgb_from_* helpers. The
+// bytes are packed first and written in one call, so --render-compare's write time measures
+// the file write rather than a per-pixel stream loop.
+[[nodiscard]] auto
+write_rgb_interleaved_ppm(std::string_view path,
+                          int width,
+                          int height,
+                          const std::vector<float>& rgb) -> bool {
+  const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height) * 3U;
+  if (rgb.size() < n) {
+    return false;
+  }
+  std::vector<char> bytes(n);
+  for (size_t i = 0; i < n; ++i) {
+    const float v = rgb[i];
+    const float c = std::isfinite(v) ? std::clamp(v, 0.0F, 1.0F) : 0.0F;
+    bytes[i] = static_cast<char>(static_cast<unsigned char>(c * 255.0F + 0.5F));
+  }
+  std::ofstream out(std::string(path), std::ios::binary);
+  if (!out) {
+    return false;
+  }
+  out << "P6\n" << width << ' ' << height << "\n255\n";
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  return static_cast<bool>(out);
+}
+
+struct Resolution {
+  int width{0};
+  int height{0};
+};
+
+// Parses "WxH" (e.g. "3840x2160"). Both sides must be whole numbers in [16, 8192]; anything
+// else, including trailing characters, is rejected.
+[[nodiscard]] auto
+parse_resolution(const char* text,
+                 Resolution& out) -> bool {
+  constexpr long k_min = 16;
+  constexpr long k_max = 8192;
+  char* end = nullptr;
+  const long w = std::strtol(text, &end, 10);
+  if (end == text || (*end != 'x' && *end != 'X')) {
+    return false;
+  }
+  const char* h_text = end + 1;
+  const long h = std::strtol(h_text, &end, 10);
+  if (end == h_text || *end != '\0') {
+    return false;
+  }
+  if (w < k_min || w > k_max || h < k_min || h > k_max) {
+    return false;
+  }
+  out = {static_cast<int>(w), static_cast<int>(h)};
+  return true;
+}
+
+// Parses a comma-separated list of "WxH" entries; fails if any entry does.
+[[nodiscard]] auto
+parse_resolution_list(const std::string& text,
+                      std::vector<Resolution>& out) -> bool {
+  out.clear();
+  std::stringstream ss(text);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    Resolution r{};
+    if (!parse_resolution(item.c_str(), r)) {
+      return false;
+    }
+    out.push_back(r);
+  }
+  return !out.empty();
+}
+
 // Gather a Dense float field's owned cells (across every local GPU) into one
 // contiguous host array in VTI point order — x fastest, then y, then z, with the
 // C components interleaved per point. cpu_buffers() must already hold device data
@@ -544,6 +622,14 @@ print_usage(const char* prog) -> void {
                "  --render-bench K          After the solve, time K plain, fused, and\n"
                "                            plain + separate-splat iterations and check that\n"
                "                            the fused step matches the plain one.\n"
+               "  --resolution WxH          Still / viewer frame size (default 1920x1080).\n"
+               "  --anim-resolution WxH     --render-every / --render-bench frame size\n"
+               "                            (default 960x540).\n"
+               "  --render-compare LIST     After the solve, render and time every style\n"
+               "                            (ray march, density splat, surfel) at each\n"
+               "                            WxH in the comma-separated LIST, writing\n"
+               "                            cmp_<W>x<H>_<style>.ppm and cmp_timings.csv\n"
+               "                            instead of the usual stills.\n"
                "  --interactive             Open the desktop viewer (needs a display).\n"
 #ifdef CARBON_HAVE_VIEWER_WEB
                "  --web                     Serve the browser viewer on --port.\n"
@@ -579,6 +665,9 @@ main(int argc,
   int64_t render_every = 0;
   std::string frame_prefix = "wt_frame_";
   int64_t render_bench = 0;
+  Resolution frame_res{1920, 1080};
+  Resolution anim_res{960, 540};
+  std::vector<Resolution> compare_res;
 #ifdef CARBON_HAVE_VIEWER_WEB
   bool web = false;
   int web_port = 5000;
@@ -596,6 +685,18 @@ main(int argc,
       frame_prefix = argv[++i];
     } else if (arg == "--render-bench" && i + 1 < argc) {
       render_bench = std::max<int64_t>(0, std::atoll(argv[++i]));
+    } else if ((arg == "--resolution" || arg == "--anim-resolution") && i + 1 < argc) {
+      if (!parse_resolution(argv[++i], arg == "--resolution" ? frame_res : anim_res)) {
+        CARBON_LOG_ERROR("render_wind_tunnel: {} expects WxH with both in [16, 8192]", arg);
+        return EXIT_FAILURE;
+      }
+    } else if (arg == "--render-compare" && i + 1 < argc) {
+      if (!parse_resolution_list(argv[++i], compare_res)) {
+        CARBON_LOG_ERROR(
+            "render_wind_tunnel: --render-compare expects WxH[,WxH...] with "
+            "every size in [16, 8192]");
+        return EXIT_FAILURE;
+      }
     } else if (arg == "--interactive") {
       interactive = true;
 #ifdef CARBON_HAVE_VIEWER_WEB
@@ -795,8 +896,8 @@ main(int argc,
   sk_ab.compile();
   sk_ba.compile();
 
-  constexpr int k_frame_w = 1920;
-  constexpr int k_frame_h = 1080;
+  const int k_frame_w = frame_res.width;
+  const int k_frame_h = frame_res.height;
   constexpr int k_samples_per_axis = 2;
   constexpr float k_splat_sigma_px = 1.75F;
   // Top-down view (look along -z, the span): flow runs +x left-to-right, +y is
@@ -817,10 +918,14 @@ main(int argc,
   // the unfused baseline the bench compares it against. Animation frames use a lighter
   // resolution and a single-sample splat than the stills, so a frame costs little next to
   // the step it rides on.
-  constexpr int k_anim_w = 960;
-  constexpr int k_anim_h = 540;
+  const int k_anim_w = anim_res.width;
+  const int k_anim_h = anim_res.height;
   constexpr int k_anim_samples_per_axis = 1;
-  constexpr float k_anim_sigma_px = 1.0F;
+  // One sample per cell needs a footprint wider than the cell spacing on screen, or a
+  // high-resolution frame shows the lattice as a dot grid. sigma = 0.6 * px/cell, floored at
+  // 1 px, leaves the default 960x540 frame (0.56 px/cell) at sigma 1.
+  constexpr float k_anim_min_sigma_px = 1.0F;
+  constexpr float k_anim_sigma_per_px_per_cell = 0.6F;
   // Above the ~5-7 % spanwise seed ripple, which otherwise fills the whole box for thousands
   // of iterations.
   constexpr float k_anim_threshold = 0.1F;
@@ -847,7 +952,9 @@ main(int argc,
     (void)anim_camera.project_pixel({bounds_max.x, cy, 0.5F * zmax}, px_hi, py_unused,
                                     depth_unused);
     const float px_per_cell = std::abs(px_hi - px_lo) / (bounds_max.x - bounds_min.x);
-    const float footprint_px = 2.0F * 3.14159265F * k_anim_sigma_px * k_anim_sigma_px;
+    const float anim_sigma_px =
+        std::max(k_anim_min_sigma_px, k_anim_sigma_per_px_per_cell * px_per_cell);
+    const float footprint_px = 2.0F * 3.14159265F * anim_sigma_px * anim_sigma_px;
     float gain = (px_per_cell * px_per_cell) /
                  (static_cast<float>(extent.z) * footprint_px * k_anim_full_scale);
     if (const char* e = std::getenv("CARBON_WT_RENDER_GAIN"); e != nullptr) {
@@ -870,7 +977,7 @@ main(int argc,
           dense, *anim_image, anim_camera,
           make_iteration_render_loader<carbon::Dense, D3Q27, BgkCollision>(dense, f_in, f_out,
                                                                            cells, params, epilogue),
-          {}, 1.0F, k_anim_samples_per_axis, k_anim_sigma_px, name));
+          {}, 1.0F, k_anim_samples_per_axis, anim_sigma_px, name));
       sk->add(build_inout_bc_kernel<D3Q27>(dense, f_out, extent, ulb_f));
       sk->compile();
       return sk;
@@ -885,7 +992,7 @@ main(int argc,
       sk->add(carbon::make_density_kernel(
           dense, *anim_image, anim_camera,
           make_population_render_loader<carbon::Dense, D3Q27, float>(f_out, cells, epilogue), {},
-          1.0F, k_anim_samples_per_axis, k_anim_sigma_px, splat_name));
+          1.0F, k_anim_samples_per_axis, anim_sigma_px, splat_name));
       sk->compile();
       return sk;
     };
@@ -896,8 +1003,9 @@ main(int argc,
     anim_image->clear(stream);
     stream.wait();
     CARBON_LOG_INFO(
-        "render_wind_tunnel: fused render {}x{} ({:.3f} px/cell) gain={:.4g} every={} bench={}",
-        k_anim_w, k_anim_h, px_per_cell, gain, render_every, render_bench);
+        "render_wind_tunnel: fused render {}x{} ({:.3f} px/cell, sigma {:.2f} px) gain={:.4g} "
+        "every={} bench={}",
+        k_anim_w, k_anim_h, px_per_cell, anim_sigma_px, gain, render_every, render_bench);
   }
 
   double frame_host_ms = 0.0;
@@ -1675,6 +1783,141 @@ main(int argc,
   }
 #endif
 
+  // The Cp view has its own camera, not the top-down one the volume passes use. The
+  // cylinder's normals are all radial in xy, i.e. perpendicular to a view down the z axis, so
+  // from there not one of them faces the eye and back-face culling correctly leaves nothing
+  // but the silhouette rim. Seeing pressure painted on a surface requires looking at its flank.
+  const auto make_cp_camera = [&](int w, int h) -> carbon::Camera {
+    return carbon::Camera::frame_bounds({cx - 1.6F * radius, cy - 1.6F * radius, 0.0F},
+                                        {cx + 1.6F * radius, cy + 1.6F * radius, zmax},
+                                        {-0.62F, 0.58F, 0.49F}, {0.0F, 0.0F, 1.0F}, 0.785398F, w,
+                                        h);
+  };
+
+  if (!compare_res.empty()) {
+    // Every render style the viewer offers, rendered from the same solved state at each
+    // requested size. Each style is timed as the viewer would pay for it: kernel build,
+    // launch, device-to-host and combine (the render_*_for_camera lambdas end in a stream
+    // wait), then the host RGB conversion and the file write separately. Ray-march and
+    // splat styles include the cylinder pass they are composited over; "cylinder" times
+    // that pass on its own.
+    constexpr int k_compare_reps = 5;
+    const auto elapsed_ms = [](std::chrono::steady_clock::time_point t0) -> double {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+          .count();
+    };
+    std::ofstream csv;
+    if (world_rank(sys) == 0) {
+      csv.open("cmp_timings.csv");
+      csv << "width,height,style,renderer,render_ms,rgb_ms,write_ms,render_ms_per_mpix\n";
+    }
+    for (const Resolution& res : compare_res) {
+      const int w = res.width;
+      const int h = res.height;
+      carbon::RayMarchImage c_vel(sys, w, h);
+      carbon::RayMarchImage c_q(sys, w, h);
+      carbon::RayMarchImage c_sphere(sys, w, h);
+      carbon::DensityImage c_vel_density(sys, w, h);
+      carbon::DensityImage c_q_density(sys, w, h);
+      carbon::SurfelImage c_cp(sys, w, h, /*with_attribute=*/true);
+      const carbon::Camera c_camera = carbon::Camera::frame_bounds(
+          bounds_min, bounds_max, {0.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 0.0F}, 0.785398F, w, h);
+      const carbon::Camera c_cp_camera = make_cp_camera(w, h);
+      std::vector<float> scratch;
+
+      struct Style {
+        const char* name;
+        const char* renderer;
+        std::function<void()> render;
+        // Fills rgb (interleaved, [0, 1]); empty for a timing-only style.
+        std::function<void(std::vector<float>&)> to_rgb;
+      };
+      const auto march = [&](const char* name, Layers layers) -> Style {
+        const bool on_q = (layers == Layers::Q || layers == Layers::QTinted);
+        return {name, "ray march",
+                [&, layers] {
+                  render_for_camera(c_camera, c_vel, c_q, c_sphere, layers);
+                },
+                [&, on_q](std::vector<float>& rgb) {
+                  carbon::viewer::rgb_from_composited_layers(on_q ? c_q : c_vel, c_sphere,
+                                                             background, rgb);
+                }};
+      };
+      const auto splat = [&](const char* name, Layers layers) -> Style {
+        const bool on_q = (layers == Layers::Q);
+        return {name, "density splat",
+                [&, layers] {
+                  render_density_for_camera(c_camera, c_vel_density, c_q_density, layers);
+                  render_sphere_for_camera(c_camera, c_sphere);
+                },
+                [&, on_q](std::vector<float>& rgb) {
+                  carbon::viewer::rgb_from_density_colormap(
+                      on_q ? c_q_density : c_vel_density,
+                      on_q ? carbon::Colormap::Viridis : carbon::Colormap::Jet, scratch);
+                  carbon::viewer::rgb_composite_ray_march_over_rgb(scratch, c_sphere, rgb);
+                }};
+      };
+      const std::vector<Style> styles = {
+          march("speed", Layers::Speed),
+          march("q", Layers::Q),
+          march("wake", Layers::Wake),
+          march("q_tinted", Layers::QTinted),
+          splat("speed_splat", Layers::Speed),
+          splat("q_splat", Layers::Q),
+          splat("wake_splat", Layers::Wake),
+          {"cp", "surfel splat",
+           [&] {
+             render_cp_for_camera(c_cp_camera, c_cp);
+           },
+           [&](std::vector<float>& rgb) {
+             carbon::viewer::rgb_from_surfel_attribute(
+                 c_cp, c_cp_camera, carbon::Colormap::CoolWarm, k_cp_min, k_cp_max, rgb);
+           }},
+          {"cylinder",
+           "ray march (SDF only)",
+           [&] {
+             render_sphere_for_camera(c_camera, c_sphere);
+           },
+           {}},
+      };
+
+      const double mpix = static_cast<double>(w) * static_cast<double>(h) * 1.0e-6;
+      for (const Style& style : styles) {
+        style.render();
+        const auto t_render = std::chrono::steady_clock::now();
+        for (int r = 0; r < k_compare_reps; ++r) {
+          style.render();
+        }
+        const double render_ms = elapsed_ms(t_render) / k_compare_reps;
+        double rgb_ms = 0.0;
+        double write_ms = 0.0;
+        if (style.to_rgb && world_rank(sys) == 0) {
+          std::vector<float> rgb;
+          const auto t_rgb = std::chrono::steady_clock::now();
+          style.to_rgb(rgb);
+          rgb_ms = elapsed_ms(t_rgb);
+          const std::string path =
+              "cmp_" + std::to_string(w) + "x" + std::to_string(h) + "_" + style.name + ".ppm";
+          const auto t_write = std::chrono::steady_clock::now();
+          if (!write_rgb_interleaved_ppm(path, w, h, rgb)) {
+            CARBON_LOG_ERROR("render_wind_tunnel: failed to write {}", path);
+            return EXIT_FAILURE;
+          }
+          write_ms = elapsed_ms(t_write);
+        }
+        CARBON_LOG_INFO(
+            "render_wind_tunnel: compare {}x{} {:<12} {:<20} render {:8.2f} ms "
+            "({:6.2f} ms/Mpix)  rgb {:7.2f} ms  write {:7.2f} ms",
+            w, h, style.name, style.renderer, render_ms, render_ms / mpix, rgb_ms, write_ms);
+        if (csv.is_open()) {
+          csv << w << ',' << h << ',' << style.name << ',' << style.renderer << ',' << render_ms
+              << ',' << rgb_ms << ',' << write_ms << ',' << render_ms / mpix << '\n';
+        }
+      }
+    }
+    return EXIT_SUCCESS;
+  }
+
   const carbon::Camera camera =
       carbon::Camera::frame_bounds(bounds_min, bounds_max, {0.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 0.0F},
                                    0.785398F, k_frame_w, k_frame_h);
@@ -1807,15 +2050,7 @@ main(int argc,
   {
     // Surface pressure on the body itself rather than a field in the fluid: a surfel splat,
     // so it needs no ray traversal and ports to the sparse grid families unchanged.
-    //
-    // Its own camera, not the top-down one the volume passes use. The cylinder's normals are
-    // all radial in xy, i.e. perpendicular to a view down the z axis, so from there not one
-    // of them faces the eye and back-face culling correctly leaves nothing but the silhouette
-    // rim. Seeing pressure painted on a surface requires looking at its flank.
-    const carbon::Camera cp_camera = carbon::Camera::frame_bounds(
-        {cx - 1.6F * radius, cy - 1.6F * radius, 0.0F},
-        {cx + 1.6F * radius, cy + 1.6F * radius, zmax}, {-0.62F, 0.58F, 0.49F}, {0.0F, 0.0F, 1.0F},
-        0.785398F, k_frame_w, k_frame_h);
+    const carbon::Camera cp_camera = make_cp_camera(k_frame_w, k_frame_h);
     carbon::SurfelImage cp_image(sys, k_frame_w, k_frame_h, /*with_attribute=*/true);
     render_cp_for_camera(cp_camera, cp_image);
     if (!cp_image.write_attribute_ppm(cp_out_path, carbon::Colormap::CoolWarm, k_cp_min,
