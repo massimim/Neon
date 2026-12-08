@@ -438,6 +438,30 @@ write_rgb_interleaved_ppm(std::string_view path,
   return static_cast<bool>(out);
 }
 
+// Top-down camera (eye on +z, looking along -z) that fits the x-y rectangle of [lo, hi] to
+// the frame. Camera::frame_bounds fits the box's bounding sphere instead, span depth
+// included, which for this flat and wide domain leaves the flow covering under half the
+// frame. The near face (z = hi.z) is the one fitted, since perspective draws it largest, and
+// the narrow field of view keeps the far face within a few percent of it.
+[[nodiscard]] auto
+top_down_camera(carbon::float32_3d lo,
+                carbon::float32_3d hi,
+                int width,
+                int height,
+                float margin = 1.02F) -> carbon::Camera {
+  constexpr float k_fov_y = 0.2618F;  // 15 degrees
+  const float aspect = static_cast<float>(width) / static_cast<float>(height);
+  const float tan_half_y = std::tan(0.5F * k_fov_y);
+  const float half_w = 0.5F * (hi.x - lo.x) * margin;
+  const float half_h = 0.5F * (hi.y - lo.y) * margin;
+  const float dist = std::max(half_h / tan_half_y, half_w / (tan_half_y * aspect));
+  const float depth = hi.z - lo.z;
+  const carbon::float32_3d target{0.5F * (lo.x + hi.x), 0.5F * (lo.y + hi.y), 0.5F * (lo.z + hi.z)};
+  const carbon::float32_3d eye{target.x, target.y, hi.z + dist};
+  return carbon::Camera::perspective(eye, target, {0.0F, 1.0F, 0.0F}, k_fov_y, 0.5F * dist,
+                                     2.0F * (dist + depth), width, height);
+}
+
 struct Resolution {
   int width{0};
   int height{0};
@@ -625,6 +649,9 @@ print_usage(const char* prog) -> void {
                "  --resolution WxH          Still / viewer frame size (default 1920x1080).\n"
                "  --anim-resolution WxH     --render-every / --render-bench frame size\n"
                "                            (default 960x540).\n"
+               "  --anim-sigma PX           Splat radius of those frames in pixels; 0 (the\n"
+               "                            default) scales it with pixels per cell. Cost\n"
+               "                            grows with its square.\n"
                "  --render-compare LIST     After the solve, render and time every style\n"
                "                            (ray march, density splat, surfel) at each\n"
                "                            WxH in the comma-separated LIST, writing\n"
@@ -668,6 +695,7 @@ main(int argc,
   Resolution frame_res{1920, 1080};
   Resolution anim_res{960, 540};
   std::vector<Resolution> compare_res;
+  float anim_sigma_override = 0.0F;
 #ifdef CARBON_HAVE_VIEWER_WEB
   bool web = false;
   int web_port = 5000;
@@ -690,6 +718,15 @@ main(int argc,
         CARBON_LOG_ERROR("render_wind_tunnel: {} expects WxH with both in [16, 8192]", arg);
         return EXIT_FAILURE;
       }
+    } else if (arg == "--anim-sigma" && i + 1 < argc) {
+      const char* text = argv[++i];
+      char* end = nullptr;
+      const float v = std::strtof(text, &end);
+      if (end == text || *end != '\0' || !std::isfinite(v) || v < 0.0F || v > 16.0F) {
+        CARBON_LOG_ERROR("render_wind_tunnel: --anim-sigma expects a number in [0, 16]");
+        return EXIT_FAILURE;
+      }
+      anim_sigma_override = v;
     } else if (arg == "--render-compare" && i + 1 < argc) {
       if (!parse_resolution_list(argv[++i], compare_res)) {
         CARBON_LOG_ERROR(
@@ -902,7 +939,8 @@ main(int argc,
   constexpr float k_splat_sigma_px = 1.75F;
   // Top-down view (look along -z, the span): flow runs +x left-to-right, +y is
   // up in frame, and the thin periodic span is integrated through — the classic
-  // 2D presentation of a von Kármán street. Aspect ~ 23R × 12R ≈ 16:9.
+  // 2D presentation of a von Kármán street. Aspect ~ 23R × 12R ≈ 16:9. The orbit viewer
+  // starts from these bounds; the file outputs use the tighter view box below.
   const float zmax = static_cast<float>(extent.z);
   const carbon::float32_3d bounds_min{cx - 3.0F * radius, cy - 6.0F * radius, 0.0F};
   const carbon::float32_3d bounds_max{cx + 20.0F * radius, cy + 6.0F * radius, zmax};
@@ -912,6 +950,15 @@ main(int argc,
   const carbon::float32_3d clip_min{cx - 2.5F * radius, cy - 6.0F * radius, -1.0F};
   const carbon::float32_3d clip_max{cx + 22.0F * radius, cy + 6.0F * radius, zmax + 1.0F};
   const carbon::float32_3d free_stream{static_cast<float>(k_ulb), 0.0F, 0.0F};
+
+  // What the top-down file outputs frame: everything the clip box lets through, i.e. the
+  // grid from the inlet-side clip plane to the outlet, at full height and span.
+  const carbon::float32_3d view_lo{std::max(clip_min.x, 0.0F), 0.0F, 0.0F};
+  const carbon::float32_3d view_hi{std::min(clip_max.x, static_cast<float>(extent.x)),
+                                   static_cast<float>(extent.y), zmax};
+  const auto make_view_camera = [&](int w, int h) -> carbon::Camera {
+    return top_down_camera(view_lo, view_hi, w, h);
+  };
 
   // --render-every / --render-bench: a fused LBM step + wake splat replaces the plain step
   // on render iterations, and a plain step + separate splat of the written populations is
@@ -923,7 +970,7 @@ main(int argc,
   constexpr int k_anim_samples_per_axis = 1;
   // One sample per cell needs a footprint wider than the cell spacing on screen, or a
   // high-resolution frame shows the lattice as a dot grid. sigma = 0.6 * px/cell, floored at
-  // 1 px, leaves the default 960x540 frame (0.56 px/cell) at sigma 1.
+  // 1 px, leaves the default 960x540 frame (about 1.4 px/cell) at sigma 1.
   constexpr float k_anim_min_sigma_px = 1.0F;
   constexpr float k_anim_sigma_per_px_per_cell = 0.6F;
   // Above the ~5-7 % spanwise seed ripple, which otherwise fills the whole box for thousands
@@ -940,20 +987,18 @@ main(int argc,
   std::unique_ptr<carbon::Skeleton> sk_split_ab;
   std::unique_ptr<carbon::Skeleton> sk_split_ba;
   if (want_fused) {
-    const carbon::Camera anim_camera =
-        carbon::Camera::frame_bounds(bounds_min, bounds_max, {0.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 0.0F},
-                                     0.785398F, k_anim_w, k_anim_h);
+    const carbon::Camera anim_camera = make_view_camera(k_anim_w, k_anim_h);
     float px_lo = 0.0F;
     float px_hi = 0.0F;
     float py_unused = 0.0F;
     float depth_unused = 0.0F;
-    (void)anim_camera.project_pixel({bounds_min.x, cy, 0.5F * zmax}, px_lo, py_unused,
-                                    depth_unused);
-    (void)anim_camera.project_pixel({bounds_max.x, cy, 0.5F * zmax}, px_hi, py_unused,
-                                    depth_unused);
-    const float px_per_cell = std::abs(px_hi - px_lo) / (bounds_max.x - bounds_min.x);
+    (void)anim_camera.project_pixel({view_lo.x, cy, 0.5F * zmax}, px_lo, py_unused, depth_unused);
+    (void)anim_camera.project_pixel({view_hi.x, cy, 0.5F * zmax}, px_hi, py_unused, depth_unused);
+    const float px_per_cell = std::abs(px_hi - px_lo) / (view_hi.x - view_lo.x);
     const float anim_sigma_px =
-        std::max(k_anim_min_sigma_px, k_anim_sigma_per_px_per_cell * px_per_cell);
+        (anim_sigma_override > 0.0F)
+            ? anim_sigma_override
+            : std::max(k_anim_min_sigma_px, k_anim_sigma_per_px_per_cell * px_per_cell);
     const float footprint_px = 2.0F * 3.14159265F * anim_sigma_px * anim_sigma_px;
     float gain = (px_per_cell * px_per_cell) /
                  (static_cast<float>(extent.z) * footprint_px * k_anim_full_scale);
@@ -1820,8 +1865,7 @@ main(int argc,
       carbon::DensityImage c_vel_density(sys, w, h);
       carbon::DensityImage c_q_density(sys, w, h);
       carbon::SurfelImage c_cp(sys, w, h, /*with_attribute=*/true);
-      const carbon::Camera c_camera = carbon::Camera::frame_bounds(
-          bounds_min, bounds_max, {0.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 0.0F}, 0.785398F, w, h);
+      const carbon::Camera c_camera = make_view_camera(w, h);
       const carbon::Camera c_cp_camera = make_cp_camera(w, h);
       std::vector<float> scratch;
 
@@ -1918,9 +1962,7 @@ main(int argc,
     return EXIT_SUCCESS;
   }
 
-  const carbon::Camera camera =
-      carbon::Camera::frame_bounds(bounds_min, bounds_max, {0.0F, 0.0F, 1.0F}, {0.0F, 1.0F, 0.0F},
-                                   0.785398F, k_frame_w, k_frame_h);
+  const carbon::Camera camera = make_view_camera(k_frame_w, k_frame_h);
   render_for_camera(camera, vel_image, q_image, sphere_image);
 
   // Export the raw fields as a VTI volume alongside the rendering: download the
